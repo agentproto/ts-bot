@@ -19,7 +19,7 @@
  *   - CLI `agentproto sessions` (TUI navigation + attach)
  *   - acme-web Active tab (session cards + terminal viewer)
  */
-import { agentprotoHome } from "../agentproto-home.js"; import { isClosedSession } from "../apps/door/closed-session.js"
+import { agentprotoHome } from "../agentproto-home.js"; import { isClosedSession } from "../apps/door/closed-session.js"; import { agentIdentityOf } from "../agent-identity.js"
 import type {
   AcpMcpServer,
   AcpPermissionResolution,
@@ -49,6 +49,7 @@ import { readCommandLogEntry, writeCommandLogEntry } from "../command-log.js"
 import { sandboxLedgerLookup, type SandboxLedgerLookup } from "../sandbox/ledger.js"
 import { stampProcessAlive, stampReadLiveness } from "./liveness-stamps.js"
 import { createColdWakeGuard } from "./cold-wake.js"
+import { costCapBreach, costCapFields, resumeCostCapInPlace } from "./cost-cap.js"
 import { readToolCallRecords as readToolCallRecordLines, writeToolCallRecord } from "../tools/tool-call-log.js"
 import { rethrowNativeToolsRefusal } from "../tools/native-tools/enforce.js"
 import { readUsageSnapshots as readUsageSnapshotLines } from "../accounts/usage-snapshot-log.js"
@@ -485,7 +486,7 @@ function releaseBlockedOn(desc: SessionDescriptor): void {
 
 import { SESSION_ID_ENV, WORKSPACE_SLUG_ENV } from "./env.js"; import { createEndedSessionSweeper } from "./process-sweep.js"
 import { isHeld } from "./held-by-rules.js"
-import { launchedPid } from "./pid-identity.js"
+import { launchedPid } from "./pid-identity.js"; import { recordedRows, restartLink } from "./restart-link.js"
 import { promptTextForIndex, quoteArg } from "./prompt-text.js"
 export {
   ADDITIONAL_READ_PATHS_ENV,
@@ -857,12 +858,8 @@ interface SessionRuntime {
   provisionCancel?: () => void
   /** Partial trailing line of the provisioning output not yet newline-ended. */
   provisionOutCarry?: string
-  /** Per-session cost cap. When set, the turn-end finally block checks
-   *  the accumulated costUsd against this ceiling and kills the session
-   *  if exceeded. */
-  maxCostUsd?: number
   /** Windowed cost-budget cap (phase 4). Recorded here for provenance/read-back;
-   *  DISTINCT from `maxCostUsd` — it never kills the session. Enforcement is a
+   *  DISTINCT from `desc.maxCostUsd` — it never kills the session. Enforcement is a
    *  governance policy auto-attached at spawn time (`policy:failed` on windowed
    *  overage), not this turn-end block. */
   costBudget?: CostBudget
@@ -2314,8 +2311,8 @@ export function createSessionsRegistry(opts?: {
    * clears the session's awaiting-permission state, and emits
    * `session:permission-resolved`. Body of the public `respondPermission`
    * API method, factored out so the `action:"gate"` path in the
-   * `agent-prompt` handler below (which resolves a permission itself, from
-   * a shell exit code rather than a human/orchestrator call) can reuse the
+   * `agent-prompt` handler below (which denies a permission itself, when its
+   * command fails, rather than on a human/orchestrator call) can reuse the
    * exact same resolution logic instead of duplicating it.
    */
   const resolvePendingPermission = async (
@@ -2534,11 +2531,11 @@ export function createSessionsRegistry(opts?: {
     // generation + 1 (prev without a stamp counts as a base row, gen 0 → 1).
     // Keeping the count here means a later `session_continue_fresh` of the
     // revived row continues the chain instead of resetting to 1.
-    // The prior generation is read from the in-memory `sessions` map ONLY:
-    // persisted rows are rehydrated into it at startup, so a predecessor is
-    // normally resident. A predecessor that is NOT in the map (forgotten, or
-    // never loaded) reads as gen 0, so that one revival restarts at 1.
-    const prevGen = sessions.get(resumedFrom)?.desc.continuationGeneration
+    // A predecessor left in the history tier is brought back first, so its
+    // generation is read and its `continuedTo` is linked like a resident one's.
+    // A predecessor held nowhere (forgotten, or never loaded) reads as gen 0,
+    // so that one revival restarts at 1.
+    const prevGen = (sessions.get(resumedFrom) ?? restoreHistory(resumedFrom))?.desc.continuationGeneration
     return {
       resumedFrom,
       continuedFrom: resumedFrom,
@@ -2601,7 +2598,7 @@ export function createSessionsRegistry(opts?: {
 
   const linkContinuedTo = (resumedFrom: string | undefined, newId: string): void => {
     if (!resumedFrom || resumedFrom === newId) return
-    const prevRt = sessions.get(resumedFrom)
+    const prevRt = sessions.get(resumedFrom) ?? restoreHistory(resumedFrom)
     if (prevRt) retireRow(prevRt, "continued", newId)
   }
 
@@ -3519,9 +3516,9 @@ export function createSessionsRegistry(opts?: {
         // The rules of `approvals.rules` and a `deny` of hooks.json refuse or approve the prompt itself (`call-gate/harness.ts`); `ask` keeps the hold.
         const harnessGate = gateHarnessPrompt(installedCallGate(), { sessionId: rt.desc.id, harness: rt.desc.harness ?? rt.desc.adapterSlug, ...promptName(evt), toolCallId: evt.toolCallId, command: hookCall.input.command, rawInput: evt.rawInput, options: normalizePermissionOptions(evt.options), held: isHeld(rt), hookDeny: decision === "deny" ? rule?.id : undefined, hookRule: rule?.id, hookGate: decision === "gate" && rule?.gate !== undefined ? expectHookGate(evt.toolCallId, rule.gate.timeoutMs) : false }, { parked: () => pendingPermissions.has(evt.toolCallId ?? ""), park: () => registerPendingPermission(rt, evt), answer: (d, feedback, optionId) => resolvePendingPermission(evt.toolCallId ?? "", { decision: d, ...(feedback ? { feedback } : {}), ...(optionId ? { optionId } : {}) }), say: l => appendLine(rt, `\x1b[31m${l}\x1b[0m`, "stderr") }).catch(err => appendLine(rt, `\x1b[31m[permission] rules not applied (${err instanceof Error ? err.message : String(err)}); the request stays held\x1b[0m`, "stderr"))
         if (decision === "gate" && rule?.gate && evt.toolCallId) {
-          // action:"gate" auto-resolves the held request itself, from a
-          // shell command's exit code, instead of waiting on a human — but
-          // it still parks it first (same as "hold"): one that dies is cancelled.
+          // action:"gate" runs a shell command: a failure denies the held request;
+          // a pass leaves it held for an answer (a rule of `approvals.rules` can
+          // allow it). It parks the request first (same as "hold") so a dying session is cancelled.
           registerPendingPermission(rt, evt)
           const toolCallId = evt.toolCallId
           const gate = rule.gate
@@ -3551,8 +3548,8 @@ export function createSessionsRegistry(opts?: {
               )
             })
         } else if (decision === "hold" || decision === "deny" || decision === "gate" || decision === "approve" || isHeld(rt)) {
-          // A "gate" decision with no toolCallId to resolve can't auto-approve
-          // or auto-deny (there is nothing to call `respondPermission` with),
+          // A "gate" decision with no toolCallId to resolve can't be denied
+          // from its command (there is nothing to call `respondPermission` with),
           // so it degrades to the same hold-for-human path as "hold"/"deny"
           // rather than silently hanging the request forever.
           if (decision !== "deny" || isHeld(rt)) registerPendingPermission(rt, evt)
@@ -4174,7 +4171,7 @@ export function createSessionsRegistry(opts?: {
   const maybeResumeAgent = async (
     rt: SessionRuntime,
     resumedFrom: "daemon-restart" | "restarted" = "daemon-restart",
-    intent: { source?: string; force?: boolean } = {},
+    intent: { source?: string; force?: boolean; renewCostCap?: boolean } = {},
   ): Promise<void> => {
     // A RETIRED dead row is never revived by an automated path, and never by
     // anyone once it has a successor (`session_superseded`) — unless the
@@ -4337,6 +4334,7 @@ export function createSessionsRegistry(opts?: {
           // An explicit revival lifts a deliberate retirement — otherwise the
           // row would read as retired while alive.
           delete rt.desc.retiredAt
+          resumeCostCapInPlace(rt.desc, intent.renewCostCap === true)
           if (rt.desc.endedReason && DELIBERATE_END_REASONS.has(rt.desc.endedReason)) {
             delete rt.desc.endedReason
           }
@@ -6723,22 +6721,15 @@ export function createSessionsRegistry(opts?: {
         transcriptWriter.recordUsageSnapshot(rt.desc.id, usage, rt.desc)
 
         // ── Context-continuity policy evaluation ─────────────────────
-        await evaluateContextContinuity(rt, { generation })
-        if (opts?.quotaWatch && rt.desc.contextContinuity?.handoffAtQuotaRemaining !== undefined) {
+        const overBudget = costCapBreach(rt.desc) // over its cap: no checkpoint turn, no continuation
+        if (!overBudget) await evaluateContextContinuity(rt, { generation })
+        if (!overBudget && opts?.quotaWatch && rt.desc.contextContinuity?.handoffAtQuotaRemaining !== undefined) {
           await evaluateQuotaHandoff(rt)
         }
 
         // ── Cost cap (best-effort, turn-granular) ────────────────────
-        const overBudget =
-          rt.maxCostUsd !== undefined &&
-          rt.desc.costUsd !== undefined &&
-          rt.desc.costUsd > rt.maxCostUsd
         if (overBudget) {
-          appendLine(
-            rt,
-            `[cost-cap] cost $${rt.desc.costUsd} exceeds max $${rt.maxCostUsd} — killing session`,
-            "stderr",
-          )
+          appendLine(rt, overBudget, "stderr")
           rt.desc.status = "killed"
           rt.desc.endedAt = new Date().toISOString()
           rt.desc.endedReason = "cost-cap-exceeded"
@@ -7416,7 +7407,7 @@ export function createSessionsRegistry(opts?: {
     rt.child.stderr?.on("data", onChunk("stderr"))
   }
   const registry: SessionsRegistry = {
-    coldHistorySize: () => history.size,
+    coldHistorySize: () => history.size, recordedRows: () => recordedRows(sessions, history),
     bootId,
     transcriptBaseDir,
     flushSessionIndexes() {
@@ -7726,7 +7717,7 @@ export function createSessionsRegistry(opts?: {
         // can legitimately be "" (a fresh fallback spawn with no continuity),
         // so it's gated on `!== undefined` rather than truthiness — a truthy
         // gate would silently drop the empty-string case.
-        ...resumeLineage(input.resumedFrom),
+        ...resumeLineage(input.resumedFrom), ...restartLink(sessions, input.replaces),
         ...(input.resumeVia !== undefined ? { resumeVia: input.resumeVia } : {}),
         ...(restartPolicy ? { restartPolicy } : {}),
         ...(input.turnRetry ? { turnRetry: input.turnRetry } : {}),
@@ -7738,6 +7729,7 @@ export function createSessionsRegistry(opts?: {
         ...(input.exposedToolOptIn?.length ? { exposedToolOptIn: [...input.exposedToolOptIn] } : {}), ...(input.toolRestrictions ? { toolRestrictions: { ...input.toolRestrictions } } : {}),
         ...(input.contextContinuity ? { contextContinuity: input.contextContinuity } : {}),
         ...(input.keepAlive ? { keepAlive: true } : {}),
+        ...costCapFields(input),
       }
       // Seed the window from the catalog so the first turn doesn't show the
       // adapter's inferred size (see context-window.ts) — a no-op for models
@@ -7770,8 +7762,7 @@ export function createSessionsRegistry(opts?: {
         delete pendingRt.desc.provisioning; pendingRt.provisionCancel = undefined
         // Runtime-only policy fields live on the SessionRuntime, not the
         // descriptor, so adopting the placeholder must copy them across or
-        // a sandbox spawn silently loses its cost caps and usage reader.
-        pendingRt.maxCostUsd = input.maxCostUsd
+        // a sandbox spawn silently loses its cost budget and usage reader.
         pendingRt.costBudget = input.costBudget
         pendingRt.readUsage = input.readUsage
         if (input.permissionHold) pendingRt.permissionHold = true
@@ -7790,7 +7781,6 @@ export function createSessionsRegistry(opts?: {
             busy: false,
             textBuf: "",
             thoughtBuf: "",
-            maxCostUsd: input.maxCostUsd,
             costBudget: input.costBudget,
             readUsage: input.readUsage,
             ...(input.permissionHold ? { permissionHold: true } : {}),
@@ -7986,6 +7976,7 @@ export function createSessionsRegistry(opts?: {
         ...(input.exposedToolOptIn?.length ? { exposedToolOptIn: [...input.exposedToolOptIn] } : {}), ...(input.toolRestrictions ? { toolRestrictions: { ...input.toolRestrictions } } : {}),
         ...(input.contextContinuity ? { contextContinuity: input.contextContinuity } : {}),
         ...(input.keepAlive ? { keepAlive: true } : {}),
+        ...costCapFields(input),
       }
       // Seed the window from the catalog so the first turn doesn't show the
       // adapter's inferred size (see context-window.ts) — a no-op for models
@@ -8004,7 +7995,6 @@ export function createSessionsRegistry(opts?: {
         busy: false,
         textBuf: "",
         thoughtBuf: "",
-        maxCostUsd: input.maxCostUsd,
         costBudget: input.costBudget,
         ...(input.permissionHold ? { permissionHold: true } : {}),
         ...(input.onCancel ? { provisionCancel: input.onCancel } : {}),
@@ -10367,7 +10357,7 @@ export function createSessionsRegistry(opts?: {
       try {
         await maybeResumeAgent(rt, "restarted", {
           source: "restart",
-          ...(opts?.force ? { force: true } : {}),
+          ...(opts?.force ? { force: true } : {}), ...(opts?.renewCostCap ? { renewCostCap: true } : {}),
         })
       } catch (err) {
         // Retired rows never revive: drop the landed schedule so the sweep
@@ -11059,11 +11049,11 @@ export function createSessionsRegistry(opts?: {
       if (fromId === toId) {
         throw new Error(`setLineageSuccessor: a session cannot succeed itself ("${fromId}")`)
       }
+      const agentId = agentIdentityOf(from.desc)
+      if (agentId !== undefined) from.desc.succeededByAgentId = agentId
       from.desc.succeededBy = toId
-      to.desc.succeeds = fromId
-      schedulePersist()
-      stampReadLiveness(from.desc)
-      stampReadLiveness(to.desc)
+      to.desc.succeeds = fromId; schedulePersist()
+      stampReadLiveness(from.desc); stampReadLiveness(to.desc)
       return to.desc
     },
     reassignParent(id, newParentId) {

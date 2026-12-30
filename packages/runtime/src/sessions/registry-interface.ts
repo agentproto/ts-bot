@@ -74,10 +74,13 @@ import type { SessionSummary } from "./summary.js"
 import type { ToolCallRecord } from "../tools/tool-call-record.js"
 import type { WorktreeProvisionProgress } from "../git/isolation.js"
 import type { CompactTerminalRowsResult } from "./registry-compaction/terminal-rows.js"
+import type { RecordedRows } from "./restart-link.js"
 
 export interface SessionsRegistry {
   /** Number of session descriptors retained in the in-memory cold tier. */
   coldHistorySize?(): number
+  /** Every row with its recorded pid, hot and cold. See `restart-link.ts`. */
+  recordedRows(): RecordedRows
   spawn(input: SpawnSessionInput): SessionDescriptor
   /** Adopt a ChildProcess that was spawned outside the registry —
    *  e.g. by the tunnel server when the host dispatches a spawn
@@ -1252,8 +1255,8 @@ export interface SessionsRegistry {
    *  abort the rest; the row simply stays dead until its next
    *  `session:exited`-triggered re-schedule. Returns true iff the session is
    *  live (`agentSession` bound) afterward; false for an unknown id or a
-   *  resume that didn't take. */
-  triggerResume(id: string, opts?: { force?: boolean }): Promise<boolean>
+   *  resume that didn't take. `renewCostCap`: see `cost-cap.ts`. */
+  triggerResume(id: string, opts?: { force?: boolean; renewCostCap?: boolean }): Promise<boolean>
   /** Execute the restart-scheduler's "box is gone" schedule for a dead box
    *  session — the FRESH-BOX move `session_restart` takes (`restartAgentSession`
    *  → `spawnOnFreshBox`), never an in-place revival. Driven by the sweep for

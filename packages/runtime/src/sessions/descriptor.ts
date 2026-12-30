@@ -25,14 +25,14 @@ import type { SessionActivitySummary } from "./activity.js"
 import type { ContextProfile, EffortLevel, Posture, RouteSpec } from "../config/session-config.js"
 import type { SessionEndReason } from "../lifecycle/end-reason.js"
 import type { SessionAwaitingQuestion } from "./event-bus.js"
-import type { SessionWaitRef } from "./status.js"
+import type { SessionWaitRef } from "./status.js"; import type { CostCapFields } from "./cost-cap.js"
 import type { SessionMessage } from "../messaging/session-message.js"
 import type { OutcomeDetail, SessionOutcome } from "../lifecycle/outcome.js"
 import type { ResolvedSessionSkill } from "../skill-imports.js"
 import type { TurnRetryPolicy } from "../lifecycle/turn-retry-policy.js"
 import type { CommandSandboxEcho, OpenedPullRequest, PendingPromptView, QueuedPrompt, RestartPolicy, SandboxReattachRecord, SessionAccessProfileEcho, SessionAuthEcho, SessionCurrentPhase, SessionHandoff, SessionKind, SessionProvisioning, SessionStatus, SessionWatcherInfo } from "./types.js"
 
-export interface SessionDescriptor extends Omit<UsageDetail, "turns">, CommandSandboxEcho {
+export interface SessionDescriptor extends Omit<UsageDetail, "turns">, CommandSandboxEcho, CostCapFields {
   id: string
   kind: SessionKind
   workspaceSlug: string
@@ -1391,11 +1391,11 @@ export interface SessionDescriptor extends Omit<UsageDetail, "turns">, CommandSa
   succeeds?: string
   /** Lineage handover - the session that TOOK OVER this row's position: its
    *  live children were re-parented to it, so it can drive them and they
-   *  report to it (`message_parent`). Set by the handover itself, in both
-   *  directions (`from.succeededBy = to` / `to.succeeds = from`), and
-   *  persisted so the declaration survives a daemon restart - it is what
+   *  report to it (`message_parent`). Set in both directions, persisted; it
    *  authorizes `session_adopt`. */
   succeededBy?: string
+  /** Agent identity (`agentIdentityOf`) frozen on this row when `succeededBy` was recorded; kept when a later succession finds no current identity. */
+  succeededByAgentId?: string
   /** Set alongside `continuedFrom` on the NEW session — the harness the
    *  checkpoint moved from/to and when. Present on every `continue_fresh`
    *  spawn, not just a cross-harness one, so a same-harness continuation
@@ -1440,9 +1440,9 @@ export interface SessionDescriptor extends Omit<UsageDetail, "turns">, CommandSa
    *  on the STORED descriptor (not just grafted onto the restart
    *  result's JSON, as it used to be) so it survives a `list()`/`get()`
    *  poll refresh and a daemon restart — see `resumeVia` for how the
-   *  continuity was (or wasn't) established, and the transcript panel's
-   *  chain-walk (vscode package) for the read side. */
-  resumedFrom?: string
+   *  continuity was (or wasn't) established. `restartOf` is the row a restart or
+   *  a fresh continuation replaced: set once (`restart-link.ts`), never by `agent_start`. */
+  resumedFrom?: string; restartOf?: string
   /** Human-readable resume path used to arrive at `resumedFrom` — e.g.
    *  "resumed via claude --resume" (provider-native PTY resume) or
    *  "resumed via ACP" (adapter-level resume), or `""` when no

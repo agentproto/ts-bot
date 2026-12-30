@@ -4,7 +4,7 @@
  * line budget; the public surface is re-exported there.
  */
 import { canResume, isProviderBoxSession, isResumable, type SessionDescriptor, type SessionsRegistry } from "./contract.js"
-import { isRetired } from "../automation/session-retirement.js"
+import { staysStopped } from "../automation/session-retirement.js"
 import { isLiveSession } from "../orchestration/lineage-handover.js"
 import type { RestartOverrides } from "../lifecycle/restart-core.js"
 
@@ -21,7 +21,7 @@ export function restartInPlaceEligible(
   return (
     ended &&
     !hasOverrides &&
-    (opts.allowDeliberateEnd === true || !isRetired(desc)) &&
+    (opts.allowDeliberateEnd === true || !staysStopped(desc)) &&
     // A provider-box row's cwd is an in-box path: a local resume would spawn
     // the adapter on the host and fail. The caller falls through to the
     // new-id path, whose sandbox gate re-attaches or boots the box.
@@ -72,12 +72,12 @@ export function restartInProgress(registry: SessionsRegistry, id: string): boole
 export async function tryRestartInPlace(
   registry: SessionsRegistry,
   desc: SessionDescriptor,
-  opts: { overrides?: RestartOverrides; allowDeliberateEnd?: boolean } = {},
+  opts: { overrides?: RestartOverrides; allowDeliberateEnd?: boolean; renewCostCap?: boolean } = {},
 ): Promise<SessionDescriptor | undefined> {
   if (!restartInPlaceEligible(desc, opts) || restartInProgress(registry, desc.id) || liveRestart(registry, desc.id)) return undefined
   let resumed = false
   try {
-    resumed = await registry.triggerResume(desc.id, { force: opts.allowDeliberateEnd === true })
+    resumed = await registry.triggerResume(desc.id, { force: opts.allowDeliberateEnd === true, renewCostCap: opts.renewCostCap === true })
   } catch {
     resumed = false
   }

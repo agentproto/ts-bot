@@ -5,7 +5,7 @@ import { createServer, request, type Server } from "node:http"
 import type { AddressInfo } from "node:net"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 
 import type { ProcessSpawner } from "../../../remote-providers/process-supervisor.js"
 import { makeCloudflaredSpawner } from "../../../remote-providers/cloudflared-runner.js"
@@ -17,6 +17,18 @@ import { exchangeProvisioningAuthorization, revokeProvisioningAuthorization } fr
 import { FakeProvisioner, ROOT, signFor } from "./fake-provisioner.js"
 import { fakeSpawner, flush, ManualClock } from "./support.js"
 
+/** How many times the identity of a connector is still unreadable: what Linux answers right after a spawn. */
+const unreadable = vi.hoisted(() => ({ times: 0 }))
+vi.mock("../../../tunnels/process-identity.js", async importOriginal => {
+  const real = await importOriginal<typeof import("../../../tunnels/process-identity.js")>()
+  const fingerprintProcess: typeof real.fingerprintProcess = (pid, readInfo) => {
+    if (pid === process.pid || unreadable.times === 0) return real.fingerprintProcess(pid, readInfo)
+    unreadable.times--
+    return null
+  }
+  return { ...real, fingerprintProcess }
+})
+
 const PROVISIONER = "https://provisioner.example.test"
 const target = { host: "127.0.0.1", port: 51_234 }
 
@@ -25,6 +37,7 @@ const servers: Server[] = []
 const children: ChildProcess[] = []
 const addresses: GateAddress[] = []
 afterEach(async () => {
+  unreadable.times = 0
   for (const g of gates.splice(0)) await g.close("shutdown")
   for (const s of servers.splice(0)) await new Promise<void>(r => s.close(() => r()))
   for (const a of addresses.splice(0)) await a.close("shutdown") // or its supervisor starts the connector again
@@ -163,6 +176,24 @@ describe("a connector left by a daemon that was killed", () => {
     expect(existsSync(path)).toBe(false)
     writeFileSync(path, "{")
     expect(() => createGateAddress(w.opts)).not.toThrow()
+  })
+
+  it("is recorded even when its identity cannot be read right after the spawn", async () => {
+    unreadable.times = 3
+    const { pid } = await left(() => {})
+    expect(unreadable.times).toBe(0)
+    expect(isPidAlive(pid)).toBe(true)
+  })
+
+  it("is stopped at once, and the opening fails, when it cannot be recorded", async () => {
+    unreadable.times = Infinity
+    const w = world(PROVISIONER, { spawner: real })
+    const a = createGateAddress(w.opts)
+    addresses.push(a)
+    await expect(a.open(target)).rejects.toThrow("could not be recorded")
+    await until(() => children.every(c => !isPidAlive(c.pid!)))
+    expect(children).toHaveLength(1)
+    expect(existsSync(connectorRecordPath(w.workspace))).toBe(false)
   })
 })
 

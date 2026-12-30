@@ -320,6 +320,34 @@ was marked `applied: "not_applied"` (it never reached the harness) is refused
 as `approval_not_approved`; a changed payload is `payload_mismatch` and a
 different requester is `not_requester`.
 
+## Replacing a pending request (`supersedes`)
+
+`approval_request` takes an optional `supersedes`: the id of the pending card
+the new request replaces. The old card is checked before anything is created,
+with exactly the right of `approval_cancel` (same existence, identity and
+operator rules, never the operator override) and the same error codes
+(`approval_not_found`, `not_requester`, `approval_not_pending`); an old card of
+an app the caller cannot reach is `app_isolated`. A refusal opens no new card.
+`supersedes` cannot be combined with `exception` or `reopens`
+(`field_not_allowed`). If the creation fails for any reason (invalid content,
+a refusal that binds the content, a rule, a disk write), the old card stays
+open and untouched. The old state is checked again right before creation when
+any await happened since the first check.
+
+Once the new card exists, it cancels the old one with `supersedeBy` set to the
+new id, with no await between creation and that transition, so nobody can
+decide the old card in between. The old card keeps the normal cancellation
+traces (`cancelledBySession`, `cancelledBySuccessor` when the right came from
+an attested operator or a declared successor, `supersedeBy`, the audit event,
+the bus event and closed cards). The answer carries `superseded: "<old id>"`
+when the old card was closed. If the cancellation fails while the new card
+exists, the answer returns the new card and `supersedeFailed` naming the old
+id, its state and how to close it with `approval_cancel`; nothing is hidden.
+When a repeat reuses the old card itself, nothing is cancelled and the answer
+says `supersedeSkipped: "same_request"`; when it reuses another card, that card
+takes the place of the old one. Without `supersedes`, the request is unchanged.
+`POST /approvals` does not take `supersedes` yet.
+
 ## Expiry and operator cancel
 
 A request that names no `expiresAt` gets one: its request time plus
@@ -345,16 +373,36 @@ The same tool also cancels a request a LATER session of the same attested
 operator asked for, under the rule `approval_consume` already applies: the
 record must carry an `operationId` (every `approval_request` and
 `POST /approvals` request now has one), and the daemon must have proved the
-same launch operator for the requesting session and for the caller. The
-record then names who withdrew it (`cancelledBySession`, with
-`cancelledBySuccessor: true` when it was not the requester itself) and the
-audit entry marks `viaSuccessor`, as `consumedBy.viaAgent` records the consume
-widening. Nothing else widens: another operator, a session launched without a
-proved operator, an operator that was only claimed (declared by a producer, or
-named at launch without the proof), the shared `claude-desktop` name and an
-app's device key are all still refused `not_requester`. A record that carries
-no `operationId` is never widened either. Withdrawing authorises nothing: it
-only moves a request away from authorization.
+same launch operator for the requesting session and for the caller.
+
+It also cancels a pending request when the requesting session has ended and
+the caller is on its declared `succeededBy` chain. The record must carry an
+`operationId` and name no operator (`originOperator` and `declaredOperator`
+absent), the predecessor must not be `running` or `starting`, the chain must
+not cycle, and the caller's current agent identity must match the card's
+(`requestedBy.agentId`, compared normalized). For the predecessor itself the
+identity frozen on the card is authoritative, since a handover may clear the
+old session's label. For the caller only its current identity counts. For each
+middle link, the daemon reads both its current identity and the identity frozen
+on the row when its own succession was recorded (`succeededByAgentId`, written
+by `setLineageSuccessor` from `agentIdentityOf` before any handover label
+clear): at least one must be present and every present value must match the
+card. A label changed after handover therefore conflicts and is refused, and an
+older row with no frozen identity and a cleared label is refused too. The
+caller must be a session, never the shared `claude-desktop` name, the operator
+or an app key. An absent identity, an absent link, a cycle or an unwired host
+check refuses `not_requester`. The same agent identity alone never suffices,
+and a declared succession alone never suffices.
+
+In both widening cases the record names who withdrew it (`cancelledBySession`,
+with `cancelledBySuccessor: true` when it was not the requester itself) and
+the audit entry marks `viaSuccessor`, as `consumedBy.viaAgent` records the
+consume widening. Nothing else widens: another operator, a session launched
+without a proved operator, an operator that was only claimed (declared by a
+producer, or named at launch without the proof), the shared `claude-desktop`
+name and an app's device key are all still refused `not_requester`. A record
+that carries no `operationId` is never widened either. Withdrawing authorises
+nothing: it only moves a request away from authorization.
 
 This is broader than the old same-requester rule, on purpose: any caller the
 daemon treats as the operator (a local process on loopback, as for `/tasks`
@@ -696,6 +744,13 @@ current responder is announced (`approval:responder`).
   settings use takes the operator proof (the up-to-date CLI or MCP bridge); a paired device is not enough. Any
   other alias is stored as before. After naming a bot in those settings, store its token again with your proof:
   one stored earlier stays in place.
+- **The entry and the webhook of those bots.** Creating or changing their `telegram` inbound entry, and
+  `telegram_bot_set_webhook` for them, take the operator proof or a paired device, and so does deleting the
+  entry. `ingress.publicUrl`, the address the takeover command accepts, takes the operator proof. The approval bridge takes a
+  button press only from an entry set with it. Take over an entry that existed before with
+  `agentproto approvals secure-webhook` on the daemon's machine: it sets a new secret at Telegram and on the
+  entry, keeps waiting messages, and puts the old state back if a step fails. A webhook set before a bot is
+  named stays where it points: set it again with your proof.
 
 ## Rules at the call sites (`approvals.rules`)
 
@@ -818,8 +873,7 @@ a card).
   never announced.
   No request is opened for a question, for a `gate` or `hold` of hooks.json alone, for a `deny`, an `allow` or a `notify`, or when no rules block
   exists: those behave as before. `permission:<id>` keeps answering the prompt.
-- **A `gate` of hooks.json never lifts a rule.** hooks.json is in the workspace, so an agent can write it: it may
-  harden a rule, never loosen one. One rule covers every case: while a `gate` command runs, the prompt is marked
+- **A `gate` of hooks.json only hardens.** A failing command refuses; a passing one approves nothing by itself. One rule covers every case: while a `gate` command runs, the prompt is marked
   `checking` from the start to the end of the command, whatever the rules say, so a delegate answering through
   `permissions_respond` is told to `retry` (this includes a prompt no rule names: a delegate now waits for the command
   there too, a deliberate hardening). The first reading of the rules only serves to refuse at once (`deny`); any other
@@ -827,8 +881,8 @@ a card).
   where a rule or an exception allows it. A command that passes is followed by a second reading, the only one that
   counts: `refuse` refuses; `ask` reserves the prompt for the responders it names (or for the owner alone when it names
   nobody) and keeps it held, the session saying why; `pass` approves; an exception is consumed and approved only when it is
-  the one the first reading found, otherwise the prompt stays held for the owner alone; with no rule left, nothing
-  changes. A reading of the rules that fails leaves the prompt held for the owner alone, and a failing command still
+  the one the first reading found, otherwise the prompt stays held for the owner alone; with no rule left, the
+  prompt stays held for an answer, as any held prompt. A reading of the rules that fails leaves the prompt held for the owner alone, and a failing command still
   refuses. The owner (a human, through `POST /permissions/:id` or a reach channel) can answer at any time, during the
   command too: that is deliberate, and the command then settles nothing.
 - **Who answers a held prompt under an `ask`.** An orchestrator answering through

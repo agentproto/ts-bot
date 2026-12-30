@@ -5,6 +5,7 @@
  * `../sessions.ts` re-exports everything here.
  */
 
+import type { CostCapFields } from "./cost-cap.js"
 import type { SessionToolRestrictions } from "../tools/session-restrictions/types.js"
 import type {
   AcpMcpServer,
@@ -705,7 +706,7 @@ export interface RegisterSessionInput {
   cwd?: string
 }
 
-export interface SpawnAgentInput {
+export interface SpawnAgentInput extends CostCapFields {
   workspaceSlug: string
   cwd: string
   /** Optional pre-set id — lets the spawner (session-spawn.ts) mint the

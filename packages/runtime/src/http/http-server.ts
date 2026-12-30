@@ -5858,7 +5858,7 @@ async function handleSessions(
       throw err
     }
     let rows = params.get("includeCold") === "true"
-      ? (await listSessionHistory(registry, listFilters.ids)).filter(row => includeArchived || !row.archived)
+      ? (await listSessionHistory(registry, listFilters.ids, row => matchesFilter(row) && narrow([row]).length > 0)).filter(row => includeArchived || !row.archived)
       : registry.list({ includeArchived })
     rows = narrow(rows.filter(matchesFilter))
     if (narrowed || params.get("includeCold") === "true") rows = sortNewestActivityFirst(rows)
@@ -7833,11 +7833,11 @@ code { color: #9ad; }
       ...(str(b.contextProfile) !== undefined ? { contextProfile: str(b.contextProfile)! } : {}),
       ...(contextContinuityOverride !== undefined ? { contextContinuity: contextContinuityOverride } : {}),
       ...(str(b.mode) !== undefined ? { mode: str(b.mode)! } : {}),
-      ...(mcpServersOverride !== undefined ? { mcpServers: mcpServersOverride } : {}),
+      ...(mcpServersOverride !== undefined ? { mcpServers: mcpServersOverride } : {}), ...(b.maxCostUsd !== undefined ? { maxCostUsd: b.maxCostUsd as number } : {}),
     }
     try {
       const restarted = await restartAgentSession(registry, resolveAgentAdapter, prev, {
-        forceAgentResume: true,
+        forceAgentResume: true, renewCostCap: true,
         overrides,
         ...(listCatalogModels ? { listCatalogModels } : {}),
         ...(resolveSandboxProvider ? { resolveSandboxProvider } : {}), ...(daemonMcpUrl ? { daemonMcpUrl } : {}),

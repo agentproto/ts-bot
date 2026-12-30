@@ -39,7 +39,7 @@ import {
   readSessionIndexAsync,
   type SessionIndexEntry,
 } from "./index-store.js"
-import { defaultTranscriptBaseDir } from "../transcripts/transcript-writer.js"
+import { defaultTranscriptBaseDir, sessionEventsPath } from "../transcripts/transcript-writer.js"
 import { toList, type StringOrList } from "./list-filters.js"
 import type { SessionDescriptor, SessionKind, SessionStatus, SessionsRegistry } from "./types.js"
 
@@ -154,12 +154,23 @@ interface ColdCache {
   expiry: NodeJS.Timeout
 }
 
+/** A partial scan: only the sessions written since `sinceMs`. */
+interface RecentCache {
+  baseDir: string
+  sinceMs: number
+  rows: SessionDescriptor[]
+  expiry: NodeJS.Timeout
+}
+
 let cache: ColdCache | undefined
+let recent: RecentCache | undefined
+/** Bumped by a reset, so a scan started before it never fills the cache. */
+let generation = 0
 const inFlight = new Map<string, Promise<SessionDescriptor[]>>()
 
-/** Rows still retained in the scan cache, including after its read TTL. */
+/** Rows still retained in the scan caches, including after their read TTL. */
 export function coldSessionCacheSize(): number {
-  return cache?.rows.length ?? 0
+  return (cache?.rows.length ?? 0) + (recent?.rows.length ?? 0)
 }
 
 function clearCachedRows(): void {
@@ -167,16 +178,39 @@ function clearCachedRows(): void {
   cache = undefined
 }
 
+function clearRecentRows(): void {
+  if (recent) clearTimeout(recent.expiry)
+  recent = undefined
+}
+
 /** Drop cached rows and prevent pending scans from repopulating the cache. */
 export function resetColdSessionCache(): void {
   clearCachedRows()
+  clearRecentRows()
   inFlight.clear()
+  generation += 1
+}
+
+/** Coarse file clocks can stamp a write slightly before the record it holds. */
+const FILE_CLOCK_SLACK_MS = 2_000
+
+/**
+ * Can a file with these stats hold a record written at or after `sinceMs`?
+ *
+ * The modification time alone cannot say: a copy or a restore puts the old one
+ * back on a file that holds newer records. The change time (`ctime`) is set by
+ * the filesystem on every write, copy and restore, and no program can set it
+ * back, so the later of the two is never before the last record.
+ */
+export function mayHoldRecordsSince(file: { mtimeMs: number; ctimeMs: number }, sinceMs: number): boolean {
+  return Math.max(file.mtimeMs, file.ctimeMs) + FILE_CLOCK_SLACK_MS >= sinceMs
 }
 
 /**
  * The on-disk session rows, newest activity first. Concurrent calls for a
- * directory share a scan; the latest cached directory's rows are released at
- * {@link COLD_TTL_MS}. Treat the returned array as read-only.
+ * directory share a scan; the latest cached directory's rows are released
+ * {@link COLD_TTL_MS} after the scan ENDS, so a scan slower than the TTL still
+ * serves the calls that follow it. Treat the returned array as read-only.
  */
 export function coldSessionRows(
   baseDir?: string,
@@ -188,15 +222,13 @@ export function coldSessionRows(
   if (pending) return pending
 
   const startedAt = Date.now()
-  const scan = readAllSessionIndexesAsync(dir, async entry => !await isForgottenSessionAsync(entry.id, dir))
-    .then(entries => {
-      const rows = entries.map(sessionDescriptorFromIndexEntry)
-      const remaining = COLD_TTL_MS - (Date.now() - startedAt)
-      if (inFlight.get(dir) === scan && remaining > 0) {
+  const scan = readAllSessionIndexesAsync(dir, async entry => !await isForgottenSessionAsync(entry.id, dir), sessionDescriptorFromIndexEntry)
+    .then(rows => {
+      if (inFlight.get(dir) === scan) {
         clearCachedRows()
-        const expiry = setTimeout(clearCachedRows, remaining)
+        const expiry = setTimeout(clearCachedRows, COLD_TTL_MS)
         expiry.unref()
-        cache = { at: now, baseDir: dir, rows, expiry }
+        cache = { at: now + (Date.now() - startedAt), baseDir: dir, rows, expiry }
       }
       return rows
     })
@@ -205,6 +237,41 @@ export function coldSessionRows(
     })
   inFlight.set(dir, scan)
   return scan
+}
+
+/**
+ * The on-disk rows whose transcript may hold records written since `sinceMs`
+ * (see {@link mayHoldRecordsSince}), and possibly older ones: callers still
+ * filter by record. One `stat` per directory replaces reading every sidecar.
+ *
+ * The result is reused for {@link COLD_TTL_MS} by calls asking for the same
+ * start or a later one, which is what the pages of one windowed read do.
+ */
+export async function coldSessionRowsSince(sinceMs: number, baseDir?: string): Promise<SessionDescriptor[]> {
+  const dir = baseDir ?? defaultTranscriptBaseDir()
+  if (cache && cache.baseDir === dir && Date.now() - cache.at < COLD_TTL_MS) return cache.rows
+  if (recent && recent.baseDir === dir && recent.sinceMs <= sinceMs) return recent.rows
+
+  const startedIn = generation
+  const rows = await readAllSessionIndexesAsync(
+    dir,
+    async entry => !await isForgottenSessionAsync(entry.id, dir),
+    sessionDescriptorFromIndexEntry,
+    async id => {
+      try {
+        return mayHoldRecordsSince(await stat(sessionEventsPath(id, dir)), sinceMs)
+      } catch {
+        return false // no transcript: no record to return
+      }
+    },
+  )
+  if (generation === startedIn) {
+    clearRecentRows()
+    const expiry = setTimeout(clearRecentRows, COLD_TTL_MS)
+    expiry.unref()
+    recent = { baseDir: dir, sinceMs, rows, expiry }
+  }
+  return rows
 }
 
 /** Drop the rows the registry says it can no longer open. */
@@ -233,21 +300,30 @@ async function coldSessionRowsById(ids: readonly string[], baseDir: string): Pro
  * With `ids`, only those sessions are returned and only their own files are
  * read: the scan costs tens of seconds on a store of 100k sessions, and a
  * caller naming its sessions needs none of the others.
+ *
+ * With `matches`, only the rows it accepts are returned. Pass it rather than
+ * filtering the result: each disk row returned costs one more sidecar read,
+ * the check that the registry can still open it.
  */
 export async function listSessionHistory(
   registry: Pick<SessionsRegistry, "get" | "hasSessionForHistory" | "list" | "transcriptBaseDir">,
   ids?: StringOrList,
+  matches: (row: SessionDescriptor) => boolean = () => true,
 ): Promise<SessionDescriptor[]> {
   const wanted = new Set(toList(ids))
   if (wanted.size > 0) {
     const held = registry.list({ includeArchived: true, includeCold: true }).filter(row => wanted.has(row.id))
     for (const row of held) wanted.delete(row.id)
     const disk = await coldSessionRowsById([...wanted], registry.transcriptBaseDir)
-    return [...held, ...await keepVisible(registry, disk)]
+    return [...held.filter(matches), ...await keepVisible(registry, disk.filter(matches))]
   }
-  const cold = await keepVisible(registry, await coldSessionRows(registry.transcriptBaseDir))
+  const cold = await keepVisible(registry, (await coldSessionRows(registry.transcriptBaseDir)).filter(matches))
   const rows = new Map(cold.map(row => [row.id, row]))
-  for (const row of registry.list({ includeArchived: true, includeCold: true })) rows.set(row.id, row)
+  for (const row of registry.list({ includeArchived: true, includeCold: true })) {
+    // The registry's row is authoritative: when it does not match, a sidecar that does is stale.
+    if (matches(row)) rows.set(row.id, row)
+    else rows.delete(row.id)
+  }
   return [...rows.values()]
 }
 
